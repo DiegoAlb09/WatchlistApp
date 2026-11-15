@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using WatchlistApi.Data;
@@ -14,10 +15,21 @@ public record RegisterRequest(string Email, string Password);
 public record LoginRequest(string Email, string Password);
 public record AuthResponse(string Token, string Email);
 
+/// <summary>Valores compartidos entre AuthController y Program.cs (la configuracion de Identity).</summary>
+public static class AuthOpciones
+{
+  public const int MaxIntentosFallidos = 5;
+  public const int MinutosBloqueo = 15;
+}
+
 [ApiController]
 [Route("api/auth")]
 public class AuthController : ControllerBase
 {
+  private const string MensajeCredenciales = "Correo o contraseña incorrectos.";
+  private static readonly string MensajeBloqueo =
+    $"Demasiados intentos fallidos. Tu cuenta quedó bloqueada {AuthOpciones.MinutosBloqueo} minutos.";
+
   private readonly UserManager<ApplicationUser> _userManager;
   private readonly AppDbContext _db;
   private readonly IConfiguration _config;
@@ -30,6 +42,7 @@ public class AuthController : ControllerBase
   }
 
   [HttpPost("register")]
+  [EnableRateLimiting("login")] // limite por IP (ver Program.cs)
   public async Task<ActionResult<AuthResponse>> Register(RegisterRequest request)
   {
     var usuarioExistente = await _userManager.FindByEmailAsync(request.Email);
@@ -51,15 +64,34 @@ public class AuthController : ControllerBase
   }
 
   [HttpPost("login")]
+  [EnableRateLimiting("login")] // capa 1: limite por IP (ver Program.cs)
   public async Task<ActionResult<AuthResponse>> Login(LoginRequest request)
   {
     var usuario = await _userManager.FindByEmailAsync(request.Email);
     if (usuario is null)
-      return Unauthorized("Correo o contraseña incorrectos.");
+      return Unauthorized(MensajeCredenciales);
+
+    // Cuentas creadas antes de activar el bloqueo: asegura que cuenten los fallos.
+    if (!usuario.LockoutEnabled)
+      await _userManager.SetLockoutEnabledAsync(usuario, true);
+
+    // Capa 2: bloqueo por cuenta. Si esta bloqueada ni siquiera se revisa la contraseña
+    // (asi un atacante tampoco puede seguir probando mientras dura el bloqueo).
+    if (await _userManager.IsLockedOutAsync(usuario))
+      return StatusCode(StatusCodes.Status429TooManyRequests, MensajeBloqueo);
 
     var passwordValido = await _userManager.CheckPasswordAsync(usuario, request.Password);
     if (!passwordValido)
-      return Unauthorized("Correo o contraseña incorrectos.");
+    {
+      await _userManager.AccessFailedAsync(usuario); // suma un fallo; al llegar al maximo bloquea
+
+      if (await _userManager.IsLockedOutAsync(usuario))
+        return StatusCode(StatusCodes.Status429TooManyRequests, MensajeBloqueo);
+
+      return Unauthorized(MensajeCredenciales);
+    }
+
+    await _userManager.ResetAccessFailedCountAsync(usuario); // un acierto reinicia el contador
 
     var token = GenerarToken(usuario);
     return Ok(new AuthResponse(token, usuario.Email!));
@@ -78,7 +110,10 @@ public class AuthController : ControllerBase
     var claims = new List<Claim>
     {
       new Claim(ClaimTypes.NameIdentifier, usuario.Id),
-      new Claim(ClaimTypes.Email, usuario.Email ?? "")
+      new Claim(ClaimTypes.Email, usuario.Email ?? ""),
+      // Sello de seguridad: Program.cs lo compara en CADA peticion con el de la base.
+      // Si cambia (nueva contraseña) o la cuenta se borra, este token deja de servir.
+      new Claim("stamp", usuario.SecurityStamp ?? "")
     };
 
     var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_config["Jwt:Key"]!));

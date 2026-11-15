@@ -1,7 +1,11 @@
+using System.Security.Claims;
 using System.Text;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using WatchlistApi.Controllers;
 using WatchlistApi.Data;
 using WatchlistApi.Models;
 using WatchlistApi.Services.Correo;
@@ -35,8 +39,40 @@ builder.Services
     options.SignIn.RequireConfirmedEmail = false;
     options.SignIn.RequireConfirmedAccount = false;
     options.Password.RequiredLength = 6; // razonable para desarrollo local
+
+    // Bloqueo por cuenta: N fallos seguidos bloquean el login un rato (ver AuthController.Login).
+    options.Lockout.AllowedForNewUsers = true;
+    options.Lockout.MaxFailedAccessAttempts = AuthOpciones.MaxIntentosFallidos;
+    options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(AuthOpciones.MinutosBloqueo);
   })
   .AddEntityFrameworkStores<AppDbContext>();
+
+// Limite de peticiones POR IP en los endpoints de autenticacion (capa 1 contra fuerza bruta).
+// Se aplica con [EnableRateLimiting("login")] en AuthController. Al excederlo responde 429
+// con un texto en español, que el cliente Blazor ya muestra tal cual en el formulario.
+builder.Services.AddRateLimiter(options =>
+{
+  options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+  options.OnRejected = async (ctx, ct) =>
+  {
+    if (ctx.Lease.TryGetMetadata(MetadataName.RetryAfter, out var espera))
+      ctx.HttpContext.Response.Headers.RetryAfter = ((int)espera.TotalSeconds).ToString();
+
+    ctx.HttpContext.Response.ContentType = "text/plain; charset=utf-8";
+    await ctx.HttpContext.Response.WriteAsync("Demasiados intentos. Espera un momento e inténtalo de nuevo.", ct);
+  };
+
+  // Login y registro: 10 peticiones por minuto por IP.
+  options.AddPolicy("login", ctx =>
+    RateLimitPartition.GetFixedWindowLimiter(
+      ctx.Connection.RemoteIpAddress?.ToString() ?? "desconocida",
+      _ => new FixedWindowRateLimiterOptions
+      {
+        PermitLimit = 10,
+        Window = TimeSpan.FromMinutes(1),
+        QueueLimit = 0
+      }));
+});
 
 // Autenticacion por JWT Bearer
 var jwtKey = builder.Configuration["Jwt:Key"]
@@ -55,7 +91,36 @@ builder.Services
       ValidateIssuerSigningKey = true,
       IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)),
       ValidateLifetime = true,
-      ClockSkew = TimeSpan.Zero      
+      ClockSkew = TimeSpan.Zero
+    };
+
+    // Sesiones REVOCABLES. El JWT es "sin estado" y dura 30 dias, asi que sin esto un token
+    // robado o viejo seguiria sirviendo aunque se cambie la contraseña o se borre la cuenta.
+    // Aqui se compara el sello de seguridad del token con el actual en la base de datos.
+    // Un token sin sello (emitido antes de este cambio) se rechaza: obliga a iniciar sesion
+    // una vez mas. Al rechazar, el cliente recibe 401 y vuelve solo a /login.
+    options.Events = new JwtBearerEvents
+    {
+      OnTokenValidated = async ctx =>
+      {
+        var userId = ctx.Principal?.FindFirstValue(ClaimTypes.NameIdentifier);
+        var selloDelToken = ctx.Principal?.FindFirstValue("stamp");
+
+        if (string.IsNullOrEmpty(userId) || string.IsNullOrEmpty(selloDelToken))
+        {
+          ctx.Fail("Sesión sin sello de seguridad.");
+          return;
+        }
+
+        var db = ctx.HttpContext.RequestServices.GetRequiredService<AppDbContext>();
+        var selloActual = await db.Users.AsNoTracking()
+          .Where(u => u.Id == userId)
+          .Select(u => u.SecurityStamp)
+          .FirstOrDefaultAsync();
+
+        if (selloActual is null || selloActual != selloDelToken)
+          ctx.Fail("Sesión revocada.");
+      }
     };
   });
 
@@ -79,6 +144,7 @@ using (var scope = app.Services.CreateScope())
 }
 
 app.UseCors("DevCors");
+app.UseRateLimiter();          // despues de CORS: asi hasta el 429 lleva las cabeceras CORS y el navegador lo deja leer
 
 app.UseAuthentication();
 app.UseAuthorization();
